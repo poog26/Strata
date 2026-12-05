@@ -86,7 +86,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
 // draft d of row j is kept with probability p_j(d), p_j = the filtered / penalised distribution of the serve's sampler; a rejection draws from p_j without d, a fully accepted window
 // draws a bonus token from the last row.  The output distribution equals plain sampling from p (lossless); temperature <= 0 and no penalties gives the greedy ids.
 struct SpecSampling {
-    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f, top_nsigma = 0.0f;
     int top_k = 64;
     uint64_t seed = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
