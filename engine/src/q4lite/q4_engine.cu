@@ -304,6 +304,51 @@ void Q4Engine::reset() {
     cudaStreamSynchronize(I.s);
 }
 
+bool Q4Engine::save_checkpoint(Q4Checkpoint& out, std::string& err) {
+    Impl& I = *p_;
+    if (!m_ || !I.mix) { err = "engine not initialized"; return false; }
+    if (I.gdn_pos_dirty) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+    out.pos = pos_;
+    out.ids_hist = I.ids_hist;
+    out.ple_ctx[0] = I.ple_ctx[0];
+    out.ple_ctx[1] = I.ple_ctx[1];
+    if (I.ple_hist) {
+        const size_t n_floats = static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram;
+        out.ple_hist.resize(n_floats);
+        if (!cu_ok(cudaMemcpyAsync(out.ple_hist.data(), I.ple_hist, n_floats * sizeof(float), cudaMemcpyDeviceToHost, I.s), "ple_hist D2H", err))
+            return false;
+    } else {
+        out.ple_hist.clear();
+    }
+    if (!out.mixers) out.mixers = std::make_shared<MixersSnapshot>();
+    return I.mix->save_recurrent(*out.mixers, pos_, I.s, err);
+}
+
+bool Q4Engine::attach_kv_prefix(Q4Checkpoint& cp, std::string& err) {
+    Impl& I = *p_;
+    if (!m_ || !I.mix || !cp.mixers || cp.pos <= 0) { err = "invalid checkpoint for kv park"; return false; }
+    return I.mix->save_kv_prefix(*cp.mixers, cp.pos, I.s, err);
+}
+
+bool Q4Engine::restore_checkpoint(const Q4Checkpoint& in, std::string& err) {
+    Impl& I = *p_;
+    if (!m_ || !I.mix || !in.mixers) { err = "invalid checkpoint"; return false; }
+    if (opt.kv_elastic && !I.mix->ensure_ctx(in.pos, err)) return false;
+    pos_ = in.pos;
+    I.ids_hist = in.ids_hist;
+    I.ple_ctx[0] = in.ple_ctx[0];
+    I.ple_ctx[1] = in.ple_ctx[1];
+    I.pre_valid = false;
+    I.hint.clear();
+    I.gdn_pos_dirty = false;
+    I.spec_open = false;
+    if (I.ple_hist && !in.ple_hist.empty()) {
+        if (!cu_ok(cudaMemcpyAsync(I.ple_hist, in.ple_hist.data(), in.ple_hist.size() * sizeof(float), cudaMemcpyHostToDevice, I.s), "ple_hist H2D", err))
+            return false;
+    }
+    return I.mix->load_recurrent(*in.mixers, I.s, err);
+}
+
 void Q4Engine::hint_next(const int* ids, int n) {
     if (!p_) return;
     if (ids && n > 0) p_->hint.assign(ids, ids + n);

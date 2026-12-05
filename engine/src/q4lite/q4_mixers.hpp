@@ -16,6 +16,15 @@
 
 namespace strata::q4lite {
 
+struct MixersSnapshot {
+    int pos = 0;
+    bool has_kv = false;              // true when kv_blob holds full KV pools + ix_pooled for [0..pos) (cross-chat parking)
+    std::vector<uint8_t> gdn_blob;    // packed GDN S + hist across all active GDN slots
+    std::vector<uint8_t> attn_blob;   // packed attention ix_tail + ix_block_pos across all active attention slots
+    std::vector<uint8_t> kv_blob;     // optional packed KV pools + ix_pooled for [0..pos) across all active attention slots
+    size_t approx_bytes() const { return gdn_blob.size() + attn_blob.size() + kv_blob.size(); }
+};
+
 class Mixers {
 public:
     virtual ~Mixers() = default;
@@ -24,6 +33,9 @@ public:
     virtual void destroy() = 0;
     virtual void set_pass(int p) { (void)p; }                        // the owner's Loop: the core pass the next gdn() / attn() calls belong to (0 = the stock state)
     virtual void reset() = 0;                                        // position 0: zero recurrent state / histories / KV
+    virtual bool save_recurrent(MixersSnapshot& out, int pos, cudaStream_t s, std::string& err) { (void)out; (void)pos; (void)s; err = "save_recurrent not supported"; return false; }
+    virtual bool save_kv_prefix(MixersSnapshot& out, int pos, cudaStream_t s, std::string& err) { (void)out; (void)pos; (void)s; err = "save_kv_prefix not supported"; return false; }
+    virtual bool load_recurrent(const MixersSnapshot& in, cudaStream_t s, std::string& err) { (void)in; (void)s; err = "load_recurrent not supported"; return false; }
     virtual bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
     virtual bool attn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) = 0;
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)

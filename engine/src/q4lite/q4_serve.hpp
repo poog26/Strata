@@ -21,6 +21,7 @@
 #pragma once
 
 #include "q4_engine.hpp"
+#include "q4_mixers.hpp"
 #include "q4_mtp.hpp"
 
 #include <algorithm>
@@ -197,7 +198,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
 }
 
 inline bool finite_row(const float* lg, int V) {
-    for (int i = 0; i < V; i += 97)
+    for (int i = 0; i < V; ++i)
         if (!std::isfinite(lg[i])) return false;
     return true;
 }
@@ -274,6 +275,63 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
+    // Recurrent-state checkpoints in pageable host RAM (~63 MiB each, zero VRAM):
+    //   sys_cp       : pinned at the first <|im_end|> (end of system prompt) for fast cross-session reuse
+    //   turn_cps     : rolling 3-slot ring of prefill checkpoints at (T0 - 1) so stripped <think>...</think> blocks
+    //                  AND identical Retry/Regenerate requests both rewind cleanly in ~4 ms instead of resetting to 0
+    //   parked_chats : capped 512 MiB host-RAM LRU pool storing full (KV + recurrent) snapshots of previous chats
+    //                  when switching between conversations (Chat A -> Chat B -> Chat A), ~10-15 ms swap, zero VRAM.
+    Q4Checkpoint sys_cp;
+    bool has_sys_cp = false;
+    std::deque<Q4Checkpoint> turn_cps;
+    std::deque<Q4Checkpoint> parked_chats;
+    constexpr size_t kMaxTurnCps = 3;
+    constexpr size_t kMaxParkedBytes = 512ull << 20;
+    auto clear_live_checkpoints = [&]() { has_sys_cp = false; sys_cp = Q4Checkpoint{}; turn_cps.clear(); };
+    auto cp_matches = [&](const Q4Checkpoint& cp, const std::vector<int>& ids, bool byp) -> bool {
+        if (cp.pos <= 0 || cp.pos >= static_cast<int>(ids.size()) || cp.bypass != byp) return false;
+        if (static_cast<int>(cp.tokens.size()) < cp.pos) return false;
+        return std::equal(cp.tokens.begin(), cp.tokens.begin() + cp.pos, ids.begin());
+    };
+    auto parked_bytes_total = [&]() -> size_t {
+        size_t tot = 0;
+        for (const auto& p : parked_chats) if (p.mixers) tot += p.mixers->approx_bytes();
+        return tot;
+    };
+    auto park_active_chat = [&]() {
+        if (turn_cps.empty() || fed <= 0) return;
+        Q4Checkpoint candidate = turn_cps.back();
+        if (candidate.pos < 64 || candidate.pos > fed || !candidate.mixers) return;
+        candidate.mixers = std::make_shared<MixersSnapshot>(*candidate.mixers);
+        // Skip if an identical or longer snapshot of this exact chat is already parked
+        for (const auto& p : parked_chats) {
+            if (p.bypass == candidate.bypass && p.pos >= candidate.pos &&
+                static_cast<int>(p.tokens.size()) >= candidate.pos &&
+                std::equal(candidate.tokens.begin(), candidate.tokens.begin() + candidate.pos, p.tokens.begin())) {
+                return;
+            }
+        }
+        std::string perr;
+        if (!E.attach_kv_prefix(candidate, perr)) {
+            std::fprintf(stderr, "q4lite: park_active_chat skipped (%s)\n", perr.c_str());
+            return;
+        }
+        const size_t need = candidate.mixers->approx_bytes();
+        if (need > kMaxParkedBytes) return;
+        // Supersede shorter ancestors of this same chat so one chat doesn't consume multiple slots
+        for (auto it = parked_chats.begin(); it != parked_chats.end();) {
+            if (it->bypass == candidate.bypass && it->pos <= candidate.pos &&
+                std::equal(it->tokens.begin(), it->tokens.begin() + it->pos, candidate.tokens.begin())) {
+                it = parked_chats.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (!parked_chats.empty() && parked_bytes_total() + need > kMaxParkedBytes) {
+            parked_chats.pop_front();
+        }
+        parked_chats.push_back(std::move(candidate));
+    };
     std::vector<float> lg;
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
@@ -306,23 +364,92 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const int limit = std::min(q.max_new, std::max(0, room));
         const double t_req = now_s();
 
-        // ---- prefix reuse
+        // ---- prefix reuse (zero-copy fast path, ~4 ms live checkpoint rewind, or ~10 ms parked-chat restore)
         int common = 0;
         {
             const int m = std::min<int>(static_cast<int>(tok.size()), T0);
             while (common < m && tok[common] == q.ids[common]) ++common;
         }
         int start = 0;
-        if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt
-        if (start > 0 && bypass != res_bypass) start = 0;
+        if (fed > 0 && E.pos() == fed && common >= fed && fed < T0 && bypass == res_bypass) {
+            start = fed;   // the resident state is already a prefix of this prompt
+        } else {
+            const Q4Checkpoint* best_live = nullptr;
+            if (has_sys_cp && cp_matches(sys_cp, q.ids, bypass)) best_live = &sys_cp;
+            for (const auto& cp : turn_cps) {
+                if (cp_matches(cp, q.ids, bypass) && (!best_live || cp.pos > best_live->pos)) best_live = &cp;
+            }
+            int best_parked_idx = -1;
+            for (int pi = 0; pi < static_cast<int>(parked_chats.size()); ++pi) {
+                if (cp_matches(parked_chats[pi], q.ids, bypass) &&
+                    (best_parked_idx < 0 || parked_chats[pi].pos > parked_chats[best_parked_idx].pos)) {
+                    best_parked_idx = pi;
+                }
+            }
+            const int live_pos = best_live ? best_live->pos : 0;
+            const int parked_pos = best_parked_idx >= 0 ? parked_chats[best_parked_idx].pos : 0;
+
+            if (parked_pos > live_pos && best_parked_idx >= 0) {
+                // Switching to a parked conversation: save the outgoing active chat first, then restore the parked one
+                Q4Checkpoint target = parked_chats[best_parked_idx];
+                parked_chats.erase(parked_chats.begin() + best_parked_idx);
+                park_active_chat();
+                std::string cerr;
+                if (E.restore_checkpoint(target, cerr)) {
+                    start = target.pos;
+                    fed = start;
+                    clear_live_checkpoints();
+                    // Re-seed turn_cps with the restored checkpoint (without its bulky kv_blob)
+                    Q4Checkpoint light = target;
+                    if (light.mixers) {
+                        auto mcopy = std::make_shared<MixersSnapshot>(*light.mixers);
+                        mcopy->has_kv = false;
+                        mcopy->kv_blob.clear();
+                        light.mixers = std::move(mcopy);
+                    }
+                    turn_cps.push_back(std::move(light));
+                } else {
+                    std::fprintf(stderr, "q4lite: parked chat restore at %d failed (%s); resetting\n", target.pos, cerr.c_str());
+                }
+            } else if (best_live) {
+                // If rewinding all the way back to sys_cp from a longer active chat, park the outgoing chat first!
+                if (has_sys_cp && best_live == &sys_cp && !turn_cps.empty() && turn_cps.back().pos > sys_cp.pos) {
+                    park_active_chat();
+                }
+                std::string cerr;
+                if (E.restore_checkpoint(*best_live, cerr)) {
+                    start = best_live->pos;
+                    fed = start;
+                    for (auto it = turn_cps.begin(); it != turn_cps.end();) {
+                        if (it->pos > start) it = turn_cps.erase(it);
+                        else ++it;
+                    }
+                    if (has_sys_cp && sys_cp.pos > start) { has_sys_cp = false; sys_cp = Q4Checkpoint{}; }
+                } else {
+                    std::fprintf(stderr, "q4lite: checkpoint restore at %d failed (%s); resetting\n", best_live->pos, cerr.c_str());
+                }
+            }
+        }
         if (start == 0) {
+            park_active_chat();
             E.reset();
             fed = 0;
+            clear_live_checkpoints();
         }
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
+
+        // Locate the first <|im_end|> (248046) so we can pin a system-prompt checkpoint for cross-session reuse
+        int sys_end = -1;
+        for (int i = 0; i + 1 < T0; ++i) {
+            if (q.ids[i] == 248046) { sys_end = i + 1; break; }
+        }
+        const bool want_sys_cp = (sys_end >= 64 && sys_end < T0 && start < sys_end && (!has_sys_cp || !cp_matches(sys_cp, q.ids, bypass)));
+        // Checkpoint at (T0 - 1) so BOTH follow-up turns (stripped <think>) AND identical Retry/Regenerate requests hit cache!
+        const int turn_cp_pos = (T0 >= 16) ? (T0 - 1) : -1;
+        const bool want_turn_cp = (turn_cp_pos > start);
 
         // ---- prefill, in chunks
         const double t0 = now_s();
@@ -331,7 +458,9 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
         while (done < T0) {
-            const int n = std::min(cfg.chunk, T0 - done);
+            int n = std::min(cfg.chunk, T0 - done);
+            if (want_sys_cp && done < sys_end && done + n > sys_end) n = sys_end - done;
+            if (want_turn_cp && done < turn_cp_pos && done + n > turn_cp_pos) n = turn_cp_pos - done;
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
@@ -347,6 +476,32 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             }
             done += n;
             fed = done;
+            if (want_sys_cp && done == sys_end) {
+                Q4Checkpoint cp;
+                std::string serr;
+                if (E.save_checkpoint(cp, serr)) {
+                    cp.bypass = bypass;
+                    cp.tokens.assign(q.ids.begin(), q.ids.begin() + sys_end);
+                    sys_cp = std::move(cp);
+                    has_sys_cp = true;
+                }
+            }
+            if (want_turn_cp && done == turn_cp_pos) {
+                Q4Checkpoint cp;
+                std::string serr;
+                if (E.save_checkpoint(cp, serr)) {
+                    cp.bypass = bypass;
+                    cp.tokens.assign(q.ids.begin(), q.ids.begin() + turn_cp_pos);
+                    bool replaced = false;
+                    for (auto& existing : turn_cps) {
+                        if (existing.pos == cp.pos) { existing = std::move(cp); replaced = true; break; }
+                    }
+                    if (!replaced) {
+                        if (turn_cps.size() >= kMaxTurnCps) turn_cps.pop_front();
+                        turn_cps.push_back(std::move(cp));
+                    }
+                }
+            }
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
@@ -407,7 +562,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); clear_live_checkpoints(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
