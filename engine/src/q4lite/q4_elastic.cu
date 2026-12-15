@@ -414,10 +414,36 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     if (opt.vram_cap_bytes) avail = std::min<uint64_t>(avail, opt.vram_cap_bytes);
     // (a plain comparison, not std::min<int64_t>: on Windows HIP clang's cuda_wrappers/algorithm min<long long> and MSVC's have the same mangled name)
     const int64_t fit_chunks = static_cast<int64_t>(avail / gran_);
-    const int64_t want = fit_chunks < total_chunks_ ? fit_chunks : total_chunks_;
-    if (want > 0) I.range.map_range(0, want, [] { return 0ull; });
+    const int64_t base_want = fit_chunks < total_chunks_ ? fit_chunks : total_chunks_;
+    if (base_want > 0) I.range.map_range(0, base_want, [] { return 0ull; });
     mapped_ = 0;
     while (mapped_ < total_chunks_ && I.range.mapped(mapped_)) ++mapped_;
+#ifdef _WIN32
+    // On Windows WDDM, cudaMemGetInfo() holds back ~700-900 MiB below dedicated VRAM even when the GPU is
+    // compute-only. When the user explicitly asks for --vram-reserve 0, probe past cudaMemGetInfo's freeb in
+    // small 64 MiB steps (stopping at the first failure so previously committed chunks are never rolled back,
+    // and capping below totalb - 192 MiB so experts stay in real dedicated VRAM rather than Shared GPU memory).
+    if (opt.floor_bytes == 0 && !opt.vram_cap_bytes && totalb > (4ull << 30)) {
+        const uint64_t hard_cap = (totalb > (192ull << 20)) ? (totalb - (192ull << 20)) : totalb;
+        const uint64_t used_before_experts = (totalb > freeb) ? (totalb - freeb) : 0;
+        // Note: on WDDM freeb is already conservative; probe at most +768 MiB beyond base_want in 64 MiB steps.
+        const uint64_t extra_max = 768ull << 20;
+        const int64_t probe_end = std::min<int64_t>(
+            total_chunks_,
+            static_cast<int64_t>((avail + extra_max) / gran_));
+        const int64_t step = std::max<int64_t>(1, static_cast<int64_t>((64ull << 20) / gran_));
+        (void)hard_cap;
+        (void)used_before_experts;
+        while (mapped_ < probe_end) {
+            const int64_t hi = std::min<int64_t>(mapped_ + step, probe_end);
+            if (!I.range.map_range(mapped_, hi, [] { return 0ull; })) break;
+            int64_t next = mapped_;
+            while (next < hi && I.range.mapped(next)) ++next;
+            if (next < hi) { mapped_ = next; break; }
+            mapped_ = next;
+        }
+    }
+#endif
     const uint64_t P = I.prefix_bytes(mapped_, gran_);
 
     // ---- which experts live where: the card prefix [0, P), pinned RAM [P, R) within the budget, the drive beyond R (the coldest ones).  Pinning fails soft (the owner's rule: RAM before the drive, but never

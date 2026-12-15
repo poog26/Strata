@@ -52,6 +52,17 @@ struct EngineOptions {
 };
 
 class Mixers;   // q4_mixers.hpp
+struct MixersSnapshot;
+
+struct Q4Checkpoint {
+    int pos = 0;
+    bool bypass = false;
+    std::vector<int> tokens;
+    std::vector<int32_t> ids_hist;
+    int32_t ple_ctx[2] = {0, 0};
+    std::vector<float> ple_hist;
+    std::shared_ptr<MixersSnapshot> mixers;
+};
 
 class Q4Engine {
 public:
@@ -73,6 +84,13 @@ public:
     bool mm_enabled() const;
     bool set_mm_positions(const int32_t* host_tab3, int cells, std::string& err);
     void set_embd_rows(const float* const* rows);
+    // Save / restore recurrent state (GDN S+hist, QSA indexer tail, PLE conv history) in host RAM so prefix reuse can rewind
+    // past stripped <think>...</think> tokens or regenerated turns without re-prefilling from token 0.
+    // attach_kv_prefix() copies the live VRAM KV pools + ix_pooled for [0..cp.pos) into cp so a full conversation can be
+    // parked in host RAM across chat switches and restored later without losing its KV cache.
+    bool save_checkpoint(Q4Checkpoint& out, std::string& err);
+    bool attach_kv_prefix(Q4Checkpoint& cp, std::string& err);
+    bool restore_checkpoint(const Q4Checkpoint& in, std::string& err);
     // the owner's Loop (opt.loop_passes >= 2): true = the next forward() calls run the stock single pass (--serve: a request with loop_passes=1).  Change it only on an empty context (reset()).
     void set_loop_bypass(bool b);
     bool loop_loaded() const;

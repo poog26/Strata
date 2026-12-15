@@ -667,6 +667,132 @@ public:
         return true;
     }
 
+    static int attn_pool_ptrs(const AttnState& st, void* ptrs[4]) {
+        if (st.kv_fmt == kKvFp16) { ptrs[0] = st.k_pool; ptrs[1] = st.v_pool; return 2; }
+        if (st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8) { ptrs[0] = st.k_q; ptrs[1] = st.v_q; ptrs[2] = st.k_scale; ptrs[3] = st.v_scale; return 4; }
+        if (st.kv_fmt == kKvQ4) { ptrs[0] = st.k_q4; ptrs[1] = st.v_q4; return 2; }
+        ptrs[0] = st.k_q; ptrs[1] = st.k_scale; ptrs[2] = st.v_q4; return 3;
+    }
+
+    bool save_recurrent(MixersSnapshot& out, int pos, cudaStream_t s, std::string& err) override {
+        if (!m_) { err = "mixers not initialized"; return false; }
+        const size_t sb = gdn_state_bytes(gs_), hb = gdn_hist_bytes(gs_);
+        const size_t tb = static_cast<size_t>(3) * as_.ixd * sizeof(float);
+        size_t g_total = 0, a_total = 0;
+        for (size_t il = 0; il < gdn_.size(); ++il) {
+            if (gdn_[il].st.S) g_total += sb + hb;
+            if (attn_state_present(attn_[il].st)) a_total += tb + sizeof(int32_t);
+        }
+        out.pos = pos;
+        out.has_kv = false;
+        out.kv_blob.clear();
+        out.gdn_blob.resize(g_total);
+        out.attn_blob.resize(a_total);
+        size_t go = 0, ao = 0;
+        for (size_t il = 0; il < gdn_.size(); ++il) {
+            if (gdn_[il].st.S) {
+                MX_CK(cudaMemcpyAsync(out.gdn_blob.data() + go, gdn_[il].st.S, sb, cudaMemcpyDeviceToHost, s), err);
+                go += sb;
+                MX_CK(cudaMemcpyAsync(out.gdn_blob.data() + go, gdn_[il].st.hist, hb, cudaMemcpyDeviceToHost, s), err);
+                go += hb;
+            }
+            if (attn_state_present(attn_[il].st)) {
+                MX_CK(cudaMemcpyAsync(out.attn_blob.data() + ao, attn_[il].st.ix_tail, tb, cudaMemcpyDeviceToHost, s), err);
+                ao += tb;
+                MX_CK(cudaMemcpyAsync(out.attn_blob.data() + ao, attn_[il].st.ix_block_pos, sizeof(int32_t), cudaMemcpyDeviceToHost, s), err);
+                ao += sizeof(int32_t);
+            }
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        return true;
+    }
+
+    bool save_kv_prefix(MixersSnapshot& out, int pos, cudaStream_t s, std::string& err) override {
+        if (!m_) { err = "mixers not initialized"; return false; }
+        if (pos <= 0 || pos > max_ctx_) { err = "save_kv_prefix: pos out of range"; return false; }
+        const size_t n_pages = static_cast<size_t>((pos + 3) / 4);
+        const size_t cells = n_pages * 4;
+        KvPoolSpec sp[4];
+        const int np = attn_kv_pool_specs(as_, max_ctx_, sp);
+        const size_t ix_bytes = n_pages * static_cast<size_t>(as_.ixd) * sizeof(float);
+        size_t per_layer = ix_bytes;
+        for (int j = 0; j < np; ++j) per_layer += cells * static_cast<size_t>(sp[j].per_cell);
+        size_t n_attn = 0;
+        for (size_t il = 0; il < attn_.size(); ++il) if (attn_state_present(attn_[il].st)) ++n_attn;
+        out.kv_blob.resize(n_attn * per_layer);
+        size_t off = 0;
+        for (size_t il = 0; il < attn_.size(); ++il) {
+            if (!attn_state_present(attn_[il].st)) continue;
+            void* ptrs[4] = {};
+            const int got = attn_pool_ptrs(attn_[il].st, ptrs);
+            if (got != np) { err = "save_kv_prefix: pool count mismatch"; return false; }
+            for (int j = 0; j < np; ++j) {
+                const size_t nb = cells * static_cast<size_t>(sp[j].per_cell);
+                MX_CK(cudaMemcpyAsync(out.kv_blob.data() + off, ptrs[j], nb, cudaMemcpyDeviceToHost, s), err);
+                off += nb;
+            }
+            MX_CK(cudaMemcpyAsync(out.kv_blob.data() + off, attn_[il].st.ix_pooled, ix_bytes, cudaMemcpyDeviceToHost, s), err);
+            off += ix_bytes;
+        }
+        MX_CK(cudaStreamSynchronize(s), err);
+        out.has_kv = true;
+        return true;
+    }
+
+    bool load_recurrent(const MixersSnapshot& in, cudaStream_t s, std::string& err) override {
+        if (!m_) { err = "mixers not initialized"; return false; }
+        const size_t sb = gdn_state_bytes(gs_), hb = gdn_hist_bytes(gs_);
+        const size_t tb = static_cast<size_t>(3) * as_.ixd * sizeof(float);
+        size_t go = 0, ao = 0;
+        for (size_t il = 0; il < gdn_.size(); ++il) {
+            if (gdn_[il].st.S) {
+                if (go + sb + hb > in.gdn_blob.size()) { err = "gdn snapshot truncated"; return false; }
+                MX_CK(cudaMemcpyAsync(gdn_[il].st.S, in.gdn_blob.data() + go, sb, cudaMemcpyHostToDevice, s), err);
+                go += sb;
+                MX_CK(cudaMemcpyAsync(gdn_[il].st.hist, in.gdn_blob.data() + go, hb, cudaMemcpyHostToDevice, s), err);
+                go += hb;
+                gdn_[il].pending = false;
+                gdn_[il].vb.n = 0;
+            }
+            if (attn_state_present(attn_[il].st)) {
+                if (ao + tb + sizeof(int32_t) > in.attn_blob.size()) { err = "attn snapshot truncated"; return false; }
+                MX_CK(cudaMemcpyAsync(attn_[il].st.ix_tail, in.attn_blob.data() + ao, tb, cudaMemcpyHostToDevice, s), err);
+                ao += tb;
+                MX_CK(cudaMemcpyAsync(attn_[il].st.ix_block_pos, in.attn_blob.data() + ao, sizeof(int32_t), cudaMemcpyHostToDevice, s), err);
+                ao += sizeof(int32_t);
+                attn_[il].pending = false;
+                attn_[il].vb.n = 0;
+            }
+            pos_[il] = in.pos;
+        }
+        if (in.has_kv && in.pos > 0) {
+            const size_t n_pages = static_cast<size_t>((in.pos + 3) / 4);
+            const size_t cells = n_pages * 4;
+            KvPoolSpec sp[4];
+            const int np = attn_kv_pool_specs(as_, max_ctx_, sp);
+            const size_t ix_bytes = n_pages * static_cast<size_t>(as_.ixd) * sizeof(float);
+            size_t off = 0;
+            for (size_t il = 0; il < attn_.size(); ++il) {
+                if (!attn_state_present(attn_[il].st)) continue;
+                void* ptrs[4] = {};
+                const int got = attn_pool_ptrs(attn_[il].st, ptrs);
+                if (got != np) { err = "load_kv_prefix: pool count mismatch"; return false; }
+                for (int j = 0; j < np; ++j) {
+                    const size_t nb = cells * static_cast<size_t>(sp[j].per_cell);
+                    if (off + nb > in.kv_blob.size()) { err = "kv snapshot truncated"; return false; }
+                    MX_CK(cudaMemcpyAsync(ptrs[j], in.kv_blob.data() + off, nb, cudaMemcpyHostToDevice, s), err);
+                    off += nb;
+                }
+                if (off + ix_bytes > in.kv_blob.size()) { err = "ix_pooled snapshot truncated"; return false; }
+                MX_CK(cudaMemcpyAsync(attn_[il].st.ix_pooled, in.kv_blob.data() + off, ix_bytes, cudaMemcpyHostToDevice, s), err);
+                off += ix_bytes;
+            }
+        }
+        verify_mode_ = false;
+        MX_CK(cudaStreamSynchronize(s), err);
+        return true;
+    }
+
     bool gdn(int il, const float* x, const float* xr, int N, int pos0, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         il += pass_ * nl_ + base_;   // the state slot of the current Loop pass (pass 0: the layer itself) and of the current batch slot
