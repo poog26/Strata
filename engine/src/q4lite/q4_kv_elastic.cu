@@ -22,7 +22,10 @@ struct KvElastic::Impl {
         uint64_t per_cell = 0, full = 0, extra = 0;
         int64_t total_chunks = 0, mapped = 0, init_chunks = 0;
         int64_t chunks_for(int64_t cells, uint64_t gran) const {
-            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
+            // QSA KV pools are paged in 4-token blocks ([page][kv_head][4][hd]): writing slot 0 of a new page
+            // writes kv_head 1 at the upper half of that 4-token page, so we must map whole 4-token pages.
+            const int64_t aligned = ((std::max<int64_t>(cells, 0) + 3) / 4) * 4;
+            const uint64_t b = static_cast<uint64_t>(aligned) * per_cell + extra;
             return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
         }
     };

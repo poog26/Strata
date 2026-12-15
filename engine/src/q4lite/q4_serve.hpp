@@ -145,7 +145,7 @@ public:
 
 struct GenReq {
     int max_new = 0;
-    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f, top_nsigma = 0.0f;
     int top_k = 64;
     uint64_t seed = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
@@ -204,8 +204,9 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         if (key == "image") { r.has_image = true; r.images.push_back(pct_decode(val)); }
         else if (key == "temperature") r.temperature = static_cast<float>(d);
         else if (key == "top_p") r.top_p = static_cast<float>(d);
-        else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
+        else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 256) ? 256 : tk; }
         else if (key == "min_p") r.min_p = static_cast<float>(d);
+        else if (key == "top_nsigma" || key == "top_n_sigma") r.top_nsigma = static_cast<float>(d);
         else if (key == "seed") r.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
         else if (key == "penalty_repeat") r.pen_repeat = static_cast<float>(d);
         else if (key == "penalty_freq") r.pen_freq = static_cast<float>(d);
@@ -261,31 +262,43 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
     }
 }
 
-// greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
+// greedy: the first index of the maximum.  Sampling: top-k (<= 256, sorted by logit, ties by index), optional top-n-sigma cutoff (logit >= max - n*sigma), softmax(/T), min_p and top-p cuts, renormalise, draw.
 inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
     if (q.temperature <= 0.0f) {
         int best = 0;
         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
         return best;
     }
-    const int K = std::min(std::max(1, q.top_k), 64);
-    int idx[64];
-    float val[64];
+    const int K = std::min(std::max(1, q.top_k), 256);
+    int idx[256];
+    float val[256];
     int n = 0;
+    double sum = 0.0, sum2 = 0.0;
+    int n_fin = 0;
+    const bool do_nsigma = q.top_nsigma > 0.0f;
     for (int i = 0; i < V; ++i) {   // insertion into a sorted list of the K best (descending value, ascending index on ties)
         const float x = lg[i];
+        if (do_nsigma && std::isfinite(x)) { sum += x; sum2 += static_cast<double>(x) * x; ++n_fin; }
         if (n == K && !(x > val[n - 1])) continue;
         int p = n < K ? n++ : n - 1;
         while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; idx[p] = idx[p - 1]; --p; }
         val[p] = x;
         idx[p] = i;
     }
-    double pr[64], z = 0;
-    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += pr[i]; }
     int cut = n;
+    if (do_nsigma && n_fin > 1 && n > 1) {
+        const double mean = sum / static_cast<double>(n_fin);
+        const double var = std::max(0.0, sum2 / static_cast<double>(n_fin) - mean * mean);
+        const double thresh = static_cast<double>(val[0]) - static_cast<double>(q.top_nsigma) * std::sqrt(var);
+        int c0 = 1;
+        while (c0 < cut && static_cast<double>(val[c0]) >= thresh) ++c0;
+        cut = c0;
+    }
+    double pr[256], z = 0;
+    for (int i = 0; i < cut; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += pr[i]; }
     if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
         int c2 = 1;
-        while (c2 < n && pr[c2] >= q.min_p) ++c2;
+        while (c2 < cut && pr[c2] >= q.min_p) ++c2;
         cut = std::min(cut, c2);
     }
     double acc = 0;
@@ -736,7 +749,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (spec && !mm_req && made == 1) {
                 // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
                 SpecSampling sp;
-                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_nsigma = q.top_nsigma; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;

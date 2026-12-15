@@ -838,6 +838,10 @@ MOVE_FAILED_LINE = "Qwen4-35B-A3B could not start: its run config still names st
 
 def needs_move_before_start(cfg) -> bool:
     """Is this a saved Qwen4 .strata run config that still names strata-q4-lite (qwen4_family.saved_route_env marks it)?"""
+    if isinstance(cfg, dict):
+        exe = cfg.get("exe")
+        if isinstance(exe, str) and os.path.isfile(exe):
+            return False
     from strata_control import qwen4_family
     return isinstance(cfg, dict) and is_qwen4(cfg) and qwen4_family.saved_q4lite(qwen4_family.saved_route_env(cfg))
 
