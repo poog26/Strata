@@ -551,9 +551,13 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or not 0 <= value <= 1:
                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
+        elif key in ("top_nsigma", "top_n_sigma"):
+            if not number or value < 0:
+                raise SystemExit(f"[strata] config sampling.{key}={value!r}: expected a number >= 0 (0 = off)")
+            out["top_nsigma"] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            if not number or value != int(value) or not 1 <= value <= 256:
+                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..256")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
@@ -617,7 +621,9 @@ def check_request_sampling(req) -> None:
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
-    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
+        if req.get("top_n_sigma") is not None and req.get("top_nsigma") is None:
+            req["top_nsigma"] = req["top_n_sigma"]
+    for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("top_nsigma", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True), ("loop_passes", True), ("loop_cd_omega", False)):
         value = (req or {}).get(key)
@@ -681,7 +687,7 @@ MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct":
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
 CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
 SAMPLING_PARAM_KEYS = (
-    "temperature", "top_p", "top_k", "min_p",
+    "temperature", "top_p", "top_k", "min_p", "top_nsigma",
     "presence_penalty", "frequency_penalty", "repetition_penalty",
 )
 

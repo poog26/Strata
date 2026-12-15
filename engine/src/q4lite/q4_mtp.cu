@@ -1540,8 +1540,8 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
 namespace {
 struct Dist {
     int n = 0;
-    int idx[64];
-    double pr[64];   // normalised after the cuts
+    int idx[256];
+    double pr[256];   // normalised after the cuts
     double prob_of(int t) const { for (int i = 0; i < n; ++i) if (idx[i] == t) return pr[i]; return 0.0; }
     int draw(std::mt19937_64& rng, int skip = -1) const {   // sample, optionally with token `skip` removed (the residual after a rejected draft)
         double z = 0;
@@ -1591,23 +1591,35 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
         d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
         return;
     }
-    const int K = std::min(std::max(1, q.top_k), 64);
-    float val[64];
+    const int K = std::min(std::max(1, q.top_k), 256);
+    float val[256];
     int n = 0;
+    double sum = 0.0, sum2 = 0.0;
+    int n_fin = 0;
+    const bool do_nsigma = q.top_nsigma > 0.0f;
     for (int i = 0; i < V; ++i) {
         const float x = lg[i];
+        if (do_nsigma && std::isfinite(x)) { sum += x; sum2 += static_cast<double>(x) * x; ++n_fin; }
         if (n == K && !(x > val[n - 1])) continue;
         int p = n < K ? n++ : n - 1;
         while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
         val[p] = x;
         d.idx[p] = i;
     }
-    double z = 0;
-    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
     int cut = n;
+    if (do_nsigma && n_fin > 1 && n > 1) {
+        const double mean = sum / static_cast<double>(n_fin);
+        const double var = std::max(0.0, sum2 / static_cast<double>(n_fin) - mean * mean);
+        const double thresh = static_cast<double>(val[0]) - static_cast<double>(q.top_nsigma) * std::sqrt(var);
+        int c0 = 1;
+        while (c0 < cut && static_cast<double>(val[c0]) >= thresh) ++c0;
+        cut = c0;
+    }
+    double z = 0;
+    for (int i = 0; i < cut; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
     if (q.min_p > 0.0f) {
         int c2 = 1;
-        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
+        while (c2 < cut && d.pr[c2] >= q.min_p) ++c2;
         cut = std::min(cut, c2);
     }
     double acc = 0;

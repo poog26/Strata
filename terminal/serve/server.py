@@ -1525,10 +1525,13 @@ class StrataEngine:
                 keys += f" top_p={float(tp)!r}"
             tk = sampling.get("top_k")
             if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+                keys += f" top_k={tk if 1 <= tk <= 256 else 256}"
             mp = sampling.get("min_p")
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 < float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
+            ns = sampling.get("top_nsigma")
+            if isinstance(ns, (int, float)) and not isinstance(ns, bool) and float(ns) > 0.0:
+                keys += f" top_nsigma={float(ns)!r}"
             on = False
             for word, key in (("repetition_penalty", "penalty_repeat"), ("frequency_penalty", "penalty_freq"), ("presence_penalty", "penalty_present")):
                 v = sampling.get(word)
@@ -1586,8 +1589,8 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            # our audited 8GiB inkling2 engine keeps up to 128 candidates
+            keys += f" top_k={tk if 1 <= tk <= 128 else 128}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -8655,7 +8658,7 @@ def make_handler(svc: Service):
                         **svc.sampling_defaults, **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
-                      if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
+                      if k in ("temperature", "top_p", "top_k", "min_p", "top_nsigma", "seed", "repetition_penalty",
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
