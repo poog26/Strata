@@ -942,7 +942,7 @@ inline void r9700_merge_2branch_tree32(int32_t root_tok,
             par1 = n_pool++;
             pool[par1] = {tok1, 0, 1, std::clamp(p1, 0.0f, 0.995f)};
         }
-        int map_sub[kMaxT];
+        int map_sub[strata::spec::TreePlan16::kMaxT];
         for (int i = 0; i < kMaxT; ++i) map_sub[i] = -1;
         map_sub[0] = par1;
         for (int v = 1; v < sub.T && n_pool < kPoolMax; ++v) {
@@ -1032,7 +1032,7 @@ inline void r9700_merge_2branch_d2_tree32(int32_t root_tok,
             if (pool[i].src_par == idA && pool[i].tok == tok2) { par2 = i; if (r2 > pool[i].reach) pool[i].reach = r2; break; }
         }
         if (par2 < 0) { par2 = n_pool++; pool[par2] = {tok2, idA, 2, r2}; }
-        int map_sub[kMaxT];
+        int map_sub[strata::spec::TreePlan16::kMaxT];
         for (int i = 0; i < kMaxT; ++i) map_sub[i] = -1;
         map_sub[0] = par2;
         for (int v = 1; v < sub.T && n_pool < kPoolMax; ++v) {
