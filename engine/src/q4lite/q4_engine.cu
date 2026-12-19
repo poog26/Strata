@@ -322,6 +322,17 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     const uint8_t** h_pf_slabs_cur = nullptr;
     const uint8_t** h_pf_slabs_staged = nullptr;
     size_t pf_slabs_n = 0;
+#if defined(STRATA_RTX30_CUDA) && !defined(STRATA_USE_HIP)
+    // Reserve explicitly requested DMA buffers before elastic placement fills WDDM.
+    // The copy stream and its events are still lazy.
+    bool reserve_stage(int count, size_t cap, size_t nsl, std::string& err) {
+        for (int i = 0; i < count; ++i)
+            if (!dalloc(&pf_stage_buf[i], cap, "prefill DMA", err)) return false;
+        if (!dalloc(&d_pf_stage_slabs, nsl, "prefill slab pointers", err)) return false;
+        pf_stage_cap = cap;
+        return true;
+    }
+#endif
     // --parallel: batch slots.  Slot 0's state lives in pos_ / ple_ctx / ple_hist; select_slot swaps the current slot's values into slots[cur] and loads the new one's.
     struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; std::vector<cudaGraphExec_t> gexec_bp; std::map<int64_t, std::vector<cudaGraphExec_t>> gexec_buckets, gexec_bp_buckets; };
     int nslots = 1, cur = 0;
@@ -682,6 +693,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     for (int k = 1; k < I.nslots; ++k)
         if (I.ple_hist && !dalloc(&I.slots[k].hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist (slot)", err)) return false;
     I.slots[0].hist = I.ple_hist;
+#if defined(STRATA_RTX30_CUDA) && !defined(STRATA_USE_HIP)
+    const int stage_count = bw::rtx30_stage_nbuf_override();
+    const int stage_mib = bw::rtx30_stage_mib_override();
+    if (I.nslots == 1 && !I.loop && M >= 64 && stage_count == 2 && stage_mib >= 32 && stage_mib <= 256 &&
+        bw::device_profile(opt.device).rtx30_optin && bw::host_stage_on(opt.device) &&
+        !I.reserve_stage(stage_count, static_cast<size_t>(stage_mib) << 20, static_cast<size_t>(c.n_layers) * c.n_exp, err)) return false;
+#endif
     if (I.nslots > 1 && bw::batch_graph_on(opt.device)) {
         dalloc(&I.d_bslot, static_cast<size_t>(std::max(64, I.nslots)), "d_bslot", err);
         if (I.ple_hist) {
@@ -1036,8 +1054,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const size_t headroom = rtx30_small ? ((prof.vram_bytes <= 13ULL * bw::kGiB) ? (128ULL << 20) : (256ULL << 20)) : (384ULL << 20);
         const size_t min_cap  = rtx30_small ? (32ULL << 20) : (64ULL << 20);
         // Keep safe free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM
-        if (nbuf_ov != 0 && cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (headroom + min_cap)) {
-            const size_t avail = freeb - headroom;
+        if (I.pf_stage_cap || (nbuf_ov != 0 && cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (headroom + min_cap))) {
+            const size_t avail = I.pf_stage_cap ? 2 * I.pf_stage_cap : freeb - headroom;
 #else  // not STRATA_RTX30_CUDA: the base text
         // Keep >= 384 MiB free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM on 12-24 GB cards
         if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (448ULL << 20)) {
@@ -1078,9 +1096,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                          cudaEventCreateWithFlags(&I.ev_stage_done[1], cudaEventDisableTiming) == cudaSuccess &&
                          cudaEventCreateWithFlags(&I.ev_moe_done[0], cudaEventDisableTiming) == cudaSuccess &&
                          cudaEventCreateWithFlags(&I.ev_moe_done[1], cudaEventDisableTiming) == cudaSuccess &&
-                         cudaMalloc(&I.pf_stage_buf[0], cap) == cudaSuccess &&
-                         (want_nbuf < 2 || cudaMalloc(&I.pf_stage_buf[1], cap) == cudaSuccess) &&
-                         cudaMalloc(&I.d_pf_stage_slabs, nsl * sizeof(const uint8_t*)) == cudaSuccess &&
+                         (I.pf_stage_cap || (cudaMalloc(&I.pf_stage_buf[0], cap) == cudaSuccess &&
+                                             (want_nbuf < 2 || cudaMalloc(&I.pf_stage_buf[1], cap) == cudaSuccess) &&
+                                             cudaMalloc(&I.d_pf_stage_slabs, nsl * sizeof(const uint8_t*)) == cudaSuccess)) &&
                          cudaMallocHost(&I.h_pf_slabs_cur, nsl * sizeof(const uint8_t*)) == cudaSuccess &&
                          cudaMallocHost(&I.h_pf_slabs_staged, nsl * sizeof(const uint8_t*)) == cudaSuccess;
             if (ok_st) {
@@ -1163,8 +1181,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         // and d_pf_stage_slabs before s_copy overwrites them for layer 0 of this chunk!
         cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[0], 0);
         cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[1], 0);
-        cudaMemcpy(I.h_pf_slabs_cur, m_->d_slab_ptrs, I.pf_slabs_n * sizeof(const uint8_t*), cudaMemcpyDeviceToHost);
-        cudaMemcpyAsync(I.d_pf_stage_slabs, m_->d_slab_ptrs, I.pf_slabs_n * sizeof(const uint8_t*), cudaMemcpyDeviceToDevice, I.s_copy);
+        // tick() may have just changed routing on the nonblocking compute stream.
+        if (!cu_ok(cudaMemcpyAsync(I.h_pf_slabs_cur, m_->d_slab_ptrs, I.pf_slabs_n * sizeof(const uint8_t*), cudaMemcpyDeviceToHost, I.s), "prefill routes", err) ||
+            !cu_ok(cudaStreamSynchronize(I.s), "prefill routes sync", err)) return false;
         enqueue_stage_layer(0, 0);   // overlap layer 0 DMA with embed + ple + hc_attn + gdn/attn + hc_mlp!
     }
 #else

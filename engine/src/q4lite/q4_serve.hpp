@@ -265,8 +265,24 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
 // greedy: the first index of the maximum.  Sampling: top-k (<= 256, sorted by logit, ties by index), optional top-n-sigma cutoff (logit >= max - n*sigma), softmax(/T), min_p and top-p cuts, renormalise, draw.
 inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
     if (q.temperature <= 0.0f) {
-        int best = 0;
-        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+        // Independent maxima avoid a V-long chain of dependent indexed loads.
+        if (V < 4 || !std::isfinite(lg[0])) {
+            int best = 0;
+            for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+            return best;
+        }
+        float hi[4] = {lg[0], lg[0], lg[0], lg[0]};
+        int ix[4] = {};
+        int i = 0;
+        for (; i <= V - 4; i += 4) {
+            for (int j = 0; j < 4; ++j) {
+                if (lg[i + j] > hi[j]) { hi[j] = lg[i + j]; ix[j] = i + j; }
+            }
+        }
+        int best = ix[0];
+        for (int j = 1; j < 4; ++j)
+            if (hi[j] > lg[best] || (hi[j] == lg[best] && ix[j] < best)) best = ix[j];
+        for (; i < V; ++i) if (lg[i] > lg[best]) best = i;
         return best;
     }
     const int K = std::min(std::max(1, q.top_k), 256);
@@ -599,12 +615,17 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
+        // The PLE gather can only reuse an exact match, including checkpoint cuts.
+        auto chunk_size = [&](int off) {
+            int n = std::min(cfg.chunk, T0 - off);
+            if (want_sys_cp && off < sys_end) n = std::min(n, sys_end - off);
+            if (want_turn_cp && off < turn_cp_pos) n = std::min(n, turn_cp_pos - off);
+            return n;
+        };
         while (done < T0) {
-            int n = std::min(cfg.chunk, T0 - done);
-            if (want_sys_cp && done < sys_end && done + n > sys_end) n = sys_end - done;
-            if (want_turn_cp && done < turn_cp_pos && done + n > turn_cp_pos) n = turn_cp_pos - done;
+            const int n = chunk_size(done);
             const bool last = done + n >= T0;
-            if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
+            if (!last) E.hint_next(q.ids.data() + done + n, chunk_size(done + n));
             if (mm_req) chunk_rows(E, mp, done, n, crow);   // the picture rows of this chunk replace the token embeddings
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !dev_pick) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr)) {
                 proto("ERR forward: %s", err.c_str());
